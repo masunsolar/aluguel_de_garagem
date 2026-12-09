@@ -52,20 +52,29 @@ export async function requireAdmin(): Promise<Response | null> {
   return (await isAdmin()) ? null : Response.json({ error: "Não autorizado." }, { status: 401 });
 }
 
-// Cookie "viz": ids das reservas (ids) e dos pedidos de crédito (crs) feitos neste navegador.
-async function neighborSession(): Promise<{ ids: string[]; crs: string[] }> {
+// Cookie "viz": ids das reservas (ids), dos pedidos de crédito (crs) e dos pacotes de usos (pks) deste navegador.
+// Assinado, não criptografado: só ids (nada pessoal). Listas com teto para o cookie nunca passar de ~4 KB.
+type Neighbor = { ids: string[]; crs: string[]; pks: string[] };
+async function neighborSession(): Promise<Neighbor> {
   const p = await read("viz", "neighbor");
   const list = (v: unknown) => (Array.isArray(v) ? (v as unknown[]).filter((x): x is string => typeof x === "string") : []);
-  return { ids: list(p?.ids), crs: list(p?.crs) };
+  return { ids: list(p?.ids), crs: list(p?.crs), pks: list(p?.pks) };
 }
 export async function neighborIds(): Promise<string[]> { return (await neighborSession()).ids; }
 export async function neighborCreditIds(): Promise<string[]> { return (await neighborSession()).crs; }
-async function saveNeighbor(s: { ids: string[]; crs: string[] }) {
-  (await cookies()).set("viz", await sign("neighbor", { ids: s.ids.slice(0, 50), crs: s.crs.slice(0, 50) }, "30d"), opts(2592000));
+export async function neighborPackageIds(): Promise<string[]> { return (await neighborSession()).pks; }
+async function saveNeighbor(s: Neighbor) {
+  // Cada id ocupa ~39 bytes no JSON e ~52 depois do base64; o navegador descarta cookie acima de 4 KB (e aí perderia tudo).
+  // Teto de 70 ids no total (~3,7 KB assinado). Os mais novos ficam na frente, então o corte tira só os mais antigos.
+  const pks = s.pks.slice(0, 10), crs = s.crs.slice(0, 20), ids = s.ids.slice(0, Math.min(50, 70 - pks.length - crs.length));
+  (await cookies()).set("viz", await sign("neighbor", { ids, crs, pks }, "30d"), opts(2592000));
 }
 export async function rememberReservation(id: string) {
   const s = await neighborSession(); await saveNeighbor({ ...s, ids: [...new Set([id, ...s.ids])] });
 }
 export async function rememberCreditRequest(id: string) {
   const s = await neighborSession(); await saveNeighbor({ ...s, crs: [...new Set([id, ...s.crs])] });
+}
+export async function rememberPackage(id: string) {
+  const s = await neighborSession(); await saveNeighbor({ ...s, pks: [...new Set([id, ...s.pks])] });
 }

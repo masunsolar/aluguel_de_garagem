@@ -13,6 +13,7 @@ import { unpaidUsedFor } from "./debts";
 import { reservationSchema } from "../validation";
 import { afterCancel, autoApply, paidOutsideCredit, sessionIsPerson } from "./credit";
 import { brl } from "../pricing";
+import { cancelCheckin } from "./packages";
 import type { Who } from "../identity";
 
 // Este módulo só devolve DTOs mínimos. Nada de nome, apto, carro, notas ou fotos.
@@ -100,6 +101,9 @@ export async function findByCode(code: string) {
 }
 /** Cancelamento pelo dono (a rota já confirmou que o id está na sessão dele). Só futuras, pendentes/confirmadas. */
 export async function cancelMine(id: string) {
+  // Check-in de pacote: devolve o USO ao pacote e não mexe em dinheiro (a reserva vale R$ 0)
+  const [pk] = await sql`select package_id from reservations where id = ${id} and package_id is not null`;
+  if (pk) return cancelCheckin(pk.package_id, id, "vizinho");
   const [cur] = await sql`select total_cents, fee_cents, payment_status, name, apartment, plate from reservations
     where id = ${id} and deleted_at is null and status in ('pendente','confirmada') and start_at > now()`;
   if (!cur) return false;
@@ -118,9 +122,10 @@ export async function cancelMine(id: string) {
 
 /** Comprovante enviado pelo dono (a rota já confirmou que o id está na sessão dele). Não muda o pagamento: o admin confere e marca. */
 export async function addReceiptMine(id: string, bytes: Buffer, mime: string) {
-  const [ok] = await sql`select (select count(*) from payment_receipts where reservation_id = ${id}) as n, payment_status
+  const [ok] = await sql`select (select count(*) from payment_receipts where reservation_id = ${id}) as n, payment_status, package_id
     from reservations where id = ${id} and deleted_at is null and status not in ('cancelada','bloqueada')`;
   if (!ok) throw new UserError("Reserva não encontrada.");
+  if (ok.package_id) throw new UserError("Este check-in é de um pacote: o comprovante vai no próprio pacote, em “Meu pacote”.");
   if (ok.payment_status === "pago") throw new UserError("Esta reserva já está marcada como paga.");
   if (Number(ok.n) >= RULES.maxReceipts) throw new UserError(`Limite de ${RULES.maxReceipts} comprovantes por reserva.`);
   await sql`with c as (insert into payment_receipts (reservation_id, mime, data) values (${id}, ${mime}, decode(${bytes.toString("base64")}, 'base64')) returning id)

@@ -63,3 +63,23 @@ export function chargeMessage(name: string | null | undefined, items: ChargeItem
     .replaceAll("{pix}", () => pix)
     .trim();
 }
+
+/** Cobrança de um PACOTE de usos (venda pendente). O admin ainda pode editar o texto antes de abrir o WhatsApp. */
+export type PackageCharge = { name: string; planName: string; uses: number; kind: "pernoite" | "diaria"; priceCents: number; validUntil: string;
+  code?: string | null; pixKey?: string | null; pixCode?: string | null; site?: string | null };
+export function packageChargeMessage(c: PackageCharge): string {
+  const first = (c.name ?? "").trim().split(/\s+/)[0] ?? "";
+  const until = c.validUntil.split("-").reverse().join("/");
+  const lines = [
+    `Oi${first ? `, ${first}` : ""}! Segue o pacote da garagem:`,
+    "",
+    `• Plano: ${c.planName} (${c.uses} ${c.kind === "pernoite" ? "pernoites" : "diárias"} nos dias que você escolher, não precisam ser seguidos)`,
+    `• Valor: ${brl(c.priceCents)}`,
+    `• Válido até: ${until}`,
+    "",
+    ...(c.code ? [`Seu código de acesso: ${c.code}`, `No site${c.site ? ` (${c.site})` : ""}, em "Meu pacote", digite o código uma vez; depois é só marcar os dias em que for usar a vaga.`, ""] : []),
+    ...(c.pixCode ? ["PIX copia e cola (já com o valor):", c.pixCode, ""] : c.pixKey ? [`Chave PIX: ${c.pixKey}`, ""] : []),
+    "Depois de pagar, envie o comprovante em \"Meu pacote\". Os check-ins liberam assim que eu confirmar o pagamento. Obrigado!",
+  ];
+  return lines.join("\n");
+}

@@ -4,6 +4,7 @@ import { RULES } from "./rules";
 import { withDefaults, type PricingConfig } from "./pricing";
 import { EMPTY_PIX, type PixConfig } from "./pix";
 import { DEFAULT_TIME_STEP, isTimeStep, type TimeStep } from "./timeslots";
+import { DEFAULT_PACKAGE_PLANS, type PackagePlan } from "./packages";
 
 export async function getPricing(): Promise<PricingConfig> {
   const r = await sql`select value from settings where key = 'pricing'`;
@@ -76,6 +77,14 @@ export async function saveSettings(pricing: PricingConfig, garageName: string, m
   if (noBookingFee !== undefined) await saveSetting("fees", { noBookingFee });
   if (chargeTemplate !== undefined) await saveSetting("charge_template", chargeTemplate.replace(/\r\n?/g, "\n").trim());
 }
+/** Planos de pacote de usos (Configurações). Banco sem a chave = planos padrão do código. */
+export async function getPackagePlans(): Promise<PackagePlan[]> {
+  const r = await sql`select value from settings where key = 'package_plans'`;
+  const v = json(r[0]?.value);
+  return Array.isArray(v) ? (v as PackagePlan[]) : DEFAULT_PACKAGE_PLANS;
+}
+/** Grava os planos com auditoria (de → para), como as outras configurações. Vendas já feitas guardam a própria foto do plano. */
+export async function savePackagePlans(plans: PackagePlan[]) { await saveSetting("package_plans", plans); }
 export async function settingsHistory() {
   return (await sql`select details, created_at from reservation_events where action = 'configuracao_alterada' order by id desc limit 10`).map((h) => ({ details: json(h.details), created_at: iso(h.created_at) }));
 }

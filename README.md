@@ -6,9 +6,9 @@ Next.js 15 + TypeScript + Tailwind 4 + Postgres (Neon). Pensado para Vercel + Ne
 | | Vizinhos | Administrador |
 |---|---|---|
 | Telas | `/` | `/admin` (login em `/admin/login`) |
-| API | `/api/config`, `/api/availability`, `/api/reservations`, `/api/minhas-reservas` (+ `/credito`) | tudo em `/api/admin/*` |
+| API | `/api/config`, `/api/availability`, `/api/reservations`, `/api/minhas-reservas` (+ `/credito`), `/api/creditos`, `/api/pacotes` | tudo em `/api/admin/*` |
 | Código | `lib/services/public.ts` (só dados mínimos) | `lib/services/admin.ts` |
-| Sessão | cookie `viz`: só lista os IDs das reservas do próprio navegador | cookie `adm`: sessão do admin (revogável) |
+| Sessão | cookie `viz`: só lista os IDs das reservas, pedidos de crédito e pacotes do próprio navegador | cookie `adm`: sessão do admin (revogável) |
 
 - **Vizinho**: vê só livre/ocupado, reserva, vê o preço, acompanha e cancela **as próprias** reservas futuras. Em outro aparelho, usa o código de acompanhamento (mostrado uma vez na confirmação; o banco guarda só o hash).
 - **Admin**: calendário de 28 dias, lista com filtros, nova reserva manual, bloqueio de horário (com motivo que o vizinho nunca vê), edição, confirmar / irregular / cancelar / excluir, fotos privadas, histórico por reserva, arrecadação, preços, nome da garagem e antecedência máxima de reserva.
@@ -60,11 +60,11 @@ Nenhuma outra variável é usada. **Não** coloque valores reais no repositório
 4. `npm run dev` → http://localhost:3000 e http://localhost:3000/admin/login
 
 ## Testar no Neon sem tocar na produção (branch de teste)
-A suíte (`npm test`, 67 verificações) grava dados de teste e zera a tabela de limites, então **nunca** aponte para o banco real.
+A suíte (`npm test`, 100 verificações) grava dados de teste e zera a tabela de limites, então **nunca** aponte para o banco real.
 1. No Neon: *Branches* → **Create branch** (nome `teste`, a partir do principal) → *Connect* escolhendo esse branch → copie a string dele.
 2. Em `.env.local` use a string **do branch** em `DATABASE_URL`, o `ADMIN_PASSWORD_HASH` de uma senha de teste e um `AUTH_SECRET`.
 3. `npm run db:init` → `npm run build` → `PORT=3100 npm start`
-4. Em outro terminal: `TEST_ADMIN_PASSWORD="a senha de teste" npm test`. Resultado esperado: `67 passaram, 0 falharam`.
+4. Em outro terminal: `TEST_ADMIN_PASSWORD="a senha de teste" npm test`. Resultado esperado: `100 passaram, 0 falharam`.
 5. Apague o branch `teste` no Neon.
 Isso valida o driver do Neon de verdade (consultas, constraints, triggers, concorrência). Se algo falhar só no Neon, é a informação mais valiosa antes de publicar.
 
@@ -157,3 +157,20 @@ Alterações ficam no histórico de configurações.
 - O formulário de reserva guarda nome, apartamento, WhatsApp e o **último veículo** usado no próprio aparelho (`localStorage`, `lib/profile.ts`) e preenche tudo na próxima vez. O vizinho pode alterar qualquer campo.
 - Os dados só são salvos depois de uma reserva concluída. Desmarcar "Lembrar meus dados" apaga o que estava salvo; "Não sou eu" limpa o formulário e o aparelho (útil em celular emprestado).
 - Nada novo vai para o servidor. Em aba anônima ou com armazenamento bloqueado, o formulário só não lembra.
+
+## Pacotes de usos (pernoites / diárias em dias não seguidos)
+Conceito paralelo aos pacotes de dias corridos (`lib/pricing.ts` não mudou) e ao crédito em dinheiro (também não mudou).
+A moradora compra **N usos** e dá **check-in** nos dias em que vai usar a vaga. Ex.: "30 pernoites" para quem só usa à noite.
+
+- **Planos** (*Configurações → Pacotes de usos*, chave `package_plans` em `settings`): nome, tipo (`pernoite` ou `diaria`), usos, preço de tabela, **mínimo com desconto**, validade (dias) e "à venda". Vêm prontos: **30 pernoites** (R$ 300, mínimo R$ 270, 60 dias) e **30 diárias** (R$ 550, mínimo R$ 500, 60 dias). Mudanças ficam no histórico de configurações e só valem para vendas novas.
+- **Janela de cada uso** (sempre com os horários de *Configurações*, nada fixo no código): pernoite = do início da noite até o check-out do dia seguinte; diária = do início do dia até o check-out do dia seguinte. Fim de semana e feriado: sem restrição.
+- **Venda** (painel → **Pacotes** → *Vender pacote*): escolha o plano, a pessoa (nome + apto ou placa, como no crédito: `sameOwner`) e o **preço cobrado** (entre o mínimo e o de tabela). O preço e a "foto" do plano ficam gravados e o banco recusa alterá-los. A validade vem preenchida (hoje + dias do plano) e pode ser ajustada.
+- **Código de acesso**: aparece **uma vez**, na hora da venda (o banco guarda só o hash, como nas reservas). *Cobrar no WhatsApp* abre a mensagem pronta e editável com plano, valor, validade, código e o **PIX copia e cola no valor do pacote**. Para cobrar de novo depois, o painel oferece gerar um código novo (o antigo para de valer; aparelhos já ligados continuam). Se faltar chave, nome ou cidade do PIX, o painel avisa.
+- **Pagamento**: a venda entra como *pendente*. A moradora (em "Meu pacote") e você podem anexar comprovantes (JPG/PNG/PDF, até 2 MB; ela até 3). **Anexar não marca pago**: você confere e clica *Marcar como pago*. Check-in só com pacote **pago, ativo, dentro da validade e com saldo**. Vencido e esgotado são calculados na leitura (sem cron).
+- **Check-in = reserva de R$ 0** já paga, ligada ao pacote (`reservations.package_id` + `package_day`). Calendário, conflitos (`no_overlap`), bloqueios (com o motivo público) e status funcionam como sempre. Regras: 1 por dia por pacote; recusa se conflitar (e não gasta uso); respeita a antecedência máxima; o de **hoje** vale mesmo depois do início da janela (grava a janela inteira), só recusa se a janela já acabou. Diárias seguidas encostam: a segunda começa quando a primeira termina.
+- **Cancelar check-in futuro** devolve o uso. **Nunca** vira crédito em dinheiro nem muda valor. No editor da reserva, check-in de pacote não deixa mudar valor/taxa, recalcular, voltar para pendente, usar crédito, registrar pagamento nem reativar um cancelado (mensagem explica o porquê). Cancelar ou excluir pelo editor também devolve o uso. **Excedente** (passou do check-out): registre uma reserva separada a partir do fim do check-in, como hoje.
+- **Admin** (painel *Pacotes*): saldo, validade, check-ins, histórico; lançar check-in por ela (inclusive dia que já passou, se ela esqueceu); cancelar check-in; **ajustar usos** e **estender validade** (sempre com motivo); cancelar o pacote (check-ins futuros são cancelados; sem reembolso automático).
+- **Resumo do mês**: pacote **pago** entra uma vez em *Recebido*, no mês do pagamento (`paid_at`); pendente entra em *A receber* no mês da venda. Check-ins valem R$ 0, então nada é contado em dobro (`lib/summary.ts`).
+- **Banco**: `use_packages` (venda), `use_package_uses` (razão: uso −1, devolução +1, ajuste ±N; trigger recusa saldo negativo/acima do total e devolver duas vezes; imutável), `use_package_receipts`, `reservation_events.package_id`. Operações que mexem no saldo usam um *advisory lock*: dois check-ins ao mesmo tempo no último uso → só um passa. Backup JSON inclui `usePackages` e `usePackageUses`; o CSV tem as colunas "pacote" e "dia do pacote".
+- **Atualização de um banco existente:** rode `db/migrations/2026-12-09-pacotes.sql` no *SQL Editor* do Neon (primeiro no branch `teste`, depois no `production`) **antes** de publicar esta versão. Só adiciona tabelas, colunas, índices, triggers e os planos padrão; pode rodar de novo sem efeito.
+

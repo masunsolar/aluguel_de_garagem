@@ -2,9 +2,9 @@
 import { useState } from "react";
 import { brl } from "@/lib/pricing";
 import { brtDay, brtToDate, fmtBR } from "@/lib/time";
+import { REVENUE, monthTotals, type PackageMoney } from "@/lib/summary";
 
-// Reservas que contam como receita (a vaga foi ou será usada). Cancelada e bloqueio não entram.
-export const REVENUE = ["pendente", "confirmada", "em_andamento", "finalizada", "irregular"];
+export { REVENUE };
 const ACTIVE = ["pendente", "confirmada", "em_andamento", "bloqueada", "irregular"];
 const month = (iso: string) => brtDay(new Date(iso)).slice(0, 7); // "2026-10" no horário de Brasília
 const label = (m: string) => { const t = new Date(m + "-15T12:00:00Z").toLocaleDateString("pt-BR", { month: "long", year: "numeric", timeZone: "UTC" }); return t[0].toUpperCase() + t.slice(1); };
@@ -17,14 +17,12 @@ const hm = (s: string) => fmtBR(s).slice(-5);
  * Créditos em caixa = créditos que VOCÊ aprovou (pedido confirmado, lançado ou sobra de pagamento registrado) no mês
  * e que ainda não foram usados. Pedido pendente não entra. Quando o crédito paga uma reserva, sai daqui e passa a
  * contar em "Recebido" no mês da reserva: o mesmo dinheiro nunca é contado duas vezes.
+ * Pacote de usos: pago entra UMA vez no mês do pagamento; pendente entra em "a receber" no mês da venda. Os check-ins
+ * são reservas de R$ 0 (não somam de novo). Contas em lib/summary.ts (testadas na suíte).
  */
-export function MonthSummary({ rows, monthlyCost, credits = [] }: { rows: any[]; monthlyCost: number; credits?: { createdAt: string; remainingCents: number }[] }) {
+export function MonthSummary({ rows, monthlyCost, credits = [], packages = [] }: { rows: any[]; monthlyCost: number; credits?: { createdAt: string; remainingCents: number }[]; packages?: PackageMoney[] }) {
   const [m, setM] = useState(() => month(new Date().toISOString()));
-  const list = rows.filter((r) => REVENUE.includes(r.status) && month(r.start_at) === m);
-  // crédito já abatido numa reserva ainda pendente conta como recebido
-  const received = list.reduce((t, r) => t + (r.payment_status === "pago" ? r.total_cents : r.credit_cents ?? 0), 0);
-  const pending = list.filter((r) => r.payment_status !== "pago").reduce((t, r) => t + r.total_cents - (r.credit_cents ?? 0), 0);
-  const credit = credits.filter((c) => month(c.createdAt) === m).reduce((t, c) => t + c.remainingCents, 0);
+  const { list, received, pending, credit, packagesReceived } = monthTotals(m, rows, credits, packages);
   const cost = Math.round(monthlyCost * 100);
   // ocupação: horas usadas dentro do mês / horas do mês (recorta reservas que atravessam a virada)
   const a = +brtToDate(m + "-01", "00:00"), b = +brtToDate(shift(m, 1) + "-01", "00:00");
@@ -40,7 +38,7 @@ export function MonthSummary({ rows, monthlyCost, credits = [] }: { rows: any[];
         <button onClick={() => setM(shift(m, 1))} className="rounded-lg border border-asfalto/20 px-3 py-1" aria-label="Próximo mês">›</button>
       </div>
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
-        <Stat label="Recebido" value={brl(received)} cls="text-livre" hint="reservas do mês" />
+        <Stat label="Recebido" value={brl(received)} cls="text-livre" hint={packagesReceived ? `reservas + ${brl(packagesReceived)} de pacotes` : "reservas do mês"} />
         <Stat label="Créditos em caixa" value={brl(credit)} cls="text-livre" hint="aprovados no mês, ainda não usados" />
         <Stat label="A receber" value={brl(pending)} />
         <Stat label="Custo da garagem" value={`− ${brl(cost)}`} cls="text-asfalto/70" />

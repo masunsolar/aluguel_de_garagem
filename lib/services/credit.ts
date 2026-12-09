@@ -141,8 +141,10 @@ export async function usedByReservation(ids: string[]): Promise<Map<string, numb
   return new Map(rows.map((r) => [r.reservation_id as string, r.s as number]));
 }
 
+/** Check-in de pacote vale R$ 0: o dinheiro é do pacote (painel Pacotes), nunca da reserva. */
+export const PACKAGE_MONEY = "Este é um check-in de pacote (R$ 0): o pagamento é do pacote, no painel Pacotes. Para cobrar um excedente, registre uma reserva separada a partir do check-out.";
 async function reservationForCredit(rid: string) {
-  const [r] = await sql`select id, name, apartment, plate, status, payment_status, total_cents,
+  const [r] = await sql`select id, name, apartment, plate, status, payment_status, total_cents, package_id,
       coalesce((select sum(u.amount_cents) from credit_uses u where u.reservation_id = reservations.id), 0)::int as credit_cents
     from reservations where id = ${rid} and deleted_at is null`;
   return r ?? null;
@@ -156,6 +158,7 @@ async function reservationForCredit(rid: string) {
 export async function registerPayment(rid: string, receivedCents: number, note?: string | null) {
   const r = await reservationForCredit(rid);
   if (!r) return null;
+  if (r.package_id) throw new UserError(PACKAGE_MONEY);
   if (["cancelada", "bloqueada"].includes(r.status)) throw new UserError("Reserva cancelada ou bloqueio não recebe pagamento.");
   if (r.payment_status === "pago") throw new UserError("Esta reserva já está paga. Para guardar um valor recebido a mais, use “Lançar crédito”.");
   const due = r.total_cents - r.credit_cents;
@@ -201,6 +204,7 @@ export async function addManualCredit(rid: string, amountCents: number, note?: s
 export async function useCreditOn(rid: string) {
   const r = await reservationForCredit(rid);
   if (!r) return null;
+  if (r.package_id) throw new UserError(PACKAGE_MONEY);
   const lots = await lotsFor(r as Who);
   if (!sumLots(lots)) throw new UserError("Esta pessoa não tem crédito disponível.");
   const [, rows] = await tx([LOCK, allocQ(rid, lots.map((l) => l.id), "admin", true)]);

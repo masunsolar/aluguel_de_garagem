@@ -713,4 +713,209 @@ await test("MIGRAÇÃO: canceladas antigas com valor ficam sem cobrança (paga v
   eq(da.total_cents, 0); eq(da.payment_status, "pendente"); eq(dbb.total_cents, 0); eq(dbb.payment_status, "pendente"); eq(dbb.credit.balanceCents, vb);
   const r2 = (await db.query(sqlText)).rows[0]; eq(Number(r2.canceladas_zeradas), 0); eq(Number(r2.pagas_que_viraram_credito), 0);
   eq((await patchRes(a, { status: "confirmada" })).status, 200); eq((await detail(a)).total_cents, va); });
+
+// ================= PACOTES DE USOS =================
+// Pacote = N usos (pernoites ou diárias) em dias não seguidos. Check-in = reserva de R$ 0 ligada ao pacote.
+await login(ADM);
+// Esta seção começa com a agenda livre perto de hoje (as seções anteriores deixam reservas espalhadas nesses dias)
+await db.query("update reservations set deleted_at = now() where deleted_at is null and end_at > now() - interval '6 days' and start_at < now() + interval '50 days'");
+const PIXCFG = { key: "garagem@exemplo.com", name: "Natan Teste", city: "Londrina" };
+const HORAS = { dayPrice: 15, nightPrice: 15, dayStartHour: 6, nightStartHour: 18, checkoutTime: "10:30" };
+const setCfg = (pricing = {}, pix = PIXCFG) => call("PUT", "/api/admin/settings", { jar: ADM, body: cfg({ pix, pricing: { ...HORAS, ...pricing } }) });
+const NOITE = { name: "Vizinha Noturna", apartment: "1203", plate: "NOI1T23", carBrand: "Honda", carModel: "Fit", carColor: "Azul", phone: "(43) 99999-0000" };
+const DIA = { name: "Moradora Diarista", apartment: "1204", plate: "DIA2R34", carBrand: "VW", carModel: "Gol", carColor: "Branco" };
+const sale = (who, o = {}) => call("POST", "/api/admin/pacotes", { jar: ADM, body: { planId: "pernoites-30", priceCents: 30000, ...who, ...o } });
+const pact = (id, body) => call("POST", `/api/admin/pacotes/${id}`, { jar: ADM, body });
+const linkPk = (code, jar) => call("POST", "/api/pacotes", { body: { code }, jar });
+const ckin = (id, day, jar, ip) => call("POST", `/api/pacotes/${id}/checkin`, { body: { day }, jar, ip });
+const minePk = async (jar, id) => (await call("GET", "/api/pacotes", { jar })).json.find((p) => p.id === id);
+const overview = async () => (await call("GET", "/api/admin/pacotes", { jar: ADM })).json;
+const pkOf = async (id) => (await overview()).packages.find((p) => p.id === id);
+/** Cria a venda, liga ao aparelho `jar` e (se pedido) marca paga. */
+async function newPackage(who, jar, o = {}, paid = true) {
+  const r = await sale(who, o); eq(r.status, 201, JSON.stringify(r.json));
+  eq((await linkPk(r.json.code, jar)).status, 200);
+  if (paid) eq((await pact(r.json.id, { action: "pagar" })).status, 200);
+  return r.json;
+}
+const NJ = {}, DJ = {}; let pkN, pkD, ckN5;
+
+await test("PACOTES: planos padrão (30 pernoites R$300 / 30 diárias R$550, 60 dias) editáveis em Configurações com auditoria; plano inválido recusado", async () => {
+  eq((await setCfg()).status, 200);
+  const s = (await call("GET", "/api/admin/settings", { jar: ADM })).json;
+  const n = s.packagePlans.find((p) => p.id === "pernoites-30"), d = s.packagePlans.find((p) => p.id === "diarias-30");
+  eq(n.kind, "pernoite"); eq(n.uses, 30); eq(n.priceCents, 30000); eq(n.minPriceCents, 27000); eq(n.validityDays, 60);
+  eq(d.kind, "diaria"); eq(d.uses, 30); eq(d.priceCents, 55000); eq(d.minPriceCents, 50000);
+  const bad = (plans) => call("PUT", "/api/admin/settings", { jar: ADM, body: { ...cfg({ pix: PIXCFG, pricing: HORAS }), packagePlans: plans } });
+  eq((await bad([{ ...n, minPriceCents: 40000 }])).status, 400); // mínimo acima da tabela
+  eq((await bad([n, n])).status, 400);                            // id repetido
+  eq((await bad([{ ...n, kind: "mensal" }])).status, 400);
+  eq((await bad([{ ...n, priceCents: 32000 }, d])).status, 200);
+  eq((await call("GET", "/api/admin/settings", { jar: ADM })).json.packagePlans[0].priceCents, 32000);
+  assert.ok((await db.query("select 1 from reservation_events where action='configuracao_alterada' and details->>'chave'='package_plans'")).rowCount >= 1);
+  eq((await bad([n, d])).status, 200); });
+await test("PACOTES: venda grava o PREÇO COBRADO (desconto até o mínimo) e a foto do plano; mudar o plano depois não muda a venda; o banco recusa alterar o preço", async () => {
+  eq((await sale(NOITE, { priceCents: 26999 })).status, 400);                     // abaixo do mínimo (R$ 270)
+  eq((await sale(NOITE, { planId: "nao-existe" })).status, 400);
+  eq((await sale({ ...NOITE, apartment: "", plate: "" })).status, 400);             // sem apto nem placa não identifica o dono
+  pkN = await newPackage(NOITE, NJ, { priceCents: 27000 }, false);
+  assert.ok(pkN.code.length >= 12); eq(pkN.validUntil, D(60));
+  const plans = (await call("GET", "/api/admin/settings", { jar: ADM })).json.packagePlans;
+  eq((await call("PUT", "/api/admin/settings", { jar: ADM, body: { ...cfg({ pix: PIXCFG, pricing: HORAS }), packagePlans: plans.map((p) => p.id === "pernoites-30" ? { ...p, uses: 20, priceCents: 40000 } : p) } })).status, 200);
+  const x = await pkOf(pkN.id); eq(x.priceCents, 27000); eq(x.listPriceCents, 30000); eq(x.usesTotal, 30); eq(x.planName, "30 pernoites");
+  await assert.rejects(db.query("update use_packages set price_cents = 1 where id = $1", [pkN.id]));
+  await assert.rejects(db.query("update use_packages set uses_total = 99 where id = $1", [pkN.id]));
+  await assert.rejects(db.query("delete from use_packages where id = $1", [pkN.id]));
+  eq((await call("PUT", "/api/admin/settings", { jar: ADM, body: { ...cfg({ pix: PIXCFG, pricing: HORAS }), packagePlans: plans } })).status, 200);
+  assert.ok((await pkOf(pkN.id)).events.some((e) => e.action === "pacote_vendido" && e.details.desconto)); });
+await test("PACOTES: pendente NÃO permite check-in; comprovante não marca pago; o código liga o aparelho e outro aparelho não vê nada", async () => {
+  const m = await minePk(NJ, pkN.id); eq(m.state, "aguardando_pagamento"); eq(m.remaining, 30); eq(m.firstName, "Vizinha");
+  const txt = (await call("GET", "/api/pacotes", { jar: NJ })).text; for (const s of ["1203", "NOI1T23", "99999", "Fit"]) assert.ok(!txt.includes(s), s);
+  const r = await ckin(pkN.id, D(5), NJ); eq(r.status, 403); assert.match(r.json.error, /pagamento/);
+  const f = new FormData(); f.append("file", new Blob([JPEG()]), "c.jpg");
+  eq((await call("POST", `/api/pacotes/${pkN.id}/comprovante`, { form: f, jar: NJ })).status, 201);
+  eq((await pkOf(pkN.id)).paymentStatus, "pendente"); eq((await pkOf(pkN.id)).receiptCount, 1);
+  const O = {}; eq((await call("GET", "/api/pacotes", { jar: O })).json.length, 0);
+  eq((await ckin(pkN.id, D(5), O)).status, 404); eq((await linkPk("codigo-errado-xyz", O)).status, 404);
+  eq((await pact(pkN.id, { action: "pagar" })).status, 200); eq((await pact(pkN.id, { action: "pagar" })).status, 400);
+  const p = await pkOf(pkN.id); eq(p.paymentStatus, "pago"); assert.ok(p.paidAt); assert.ok(p.events.some((e) => e.action === "pacote_pago")); });
+await test("PACOTES: check-in reduz o saldo e vira reserva de R$ 0 já paga, ligada ao pacote, na janela de PERNOITE da configuração (18:00 → 10:30); duplicado no mesmo dia → 409", async () => {
+  const r = await ckin(pkN.id, D(5), NJ); eq(r.status, 201, JSON.stringify(r.json)); eq(r.json.n, 1); eq(r.json.of, 30); ckN5 = r.json.id;
+  const row = await dbRow(ckN5); eq(row.total_cents, 0); eq(row.payment_status, "pago"); eq(row.status, "confirmada"); eq(row.source, "vizinho"); eq(row.package_id, pkN.id);
+  eq(row.start_at.toISOString(), Z(D(5), "18:00")); eq(row.end_at.toISOString(), Z(D(6), "10:30")); eq(row.plate, "NOI1T23");
+  eq(row.price_breakdown.packageUse.n, 1); eq(row.price_breakdown.packageUse.of, 30);
+  eq((await minePk(NJ, pkN.id)).remaining, 29);
+  const dup = await ckin(pkN.id, D(5), NJ); eq(dup.status, 409); eq((await minePk(NJ, pkN.id)).remaining, 29);
+  const av = await call("GET", "/api/availability"); assert.ok(av.json.some((b) => b.start === Z(D(5), "18:00"))); assert.ok(!av.text.includes("Noturna"));
+  assert.ok((await detail(ckN5)).events.some((e) => e.action === "pacote_uso_consumido")); });
+await test("PACOTES: conflito com reserva de outra pessoa e com bloqueio (com e sem motivo público) recusa e NÃO gasta uso", async () => {
+  eq((await book(D(7), "20:00", D(7), "22:00", { extra: { name: "Outro Vizinho", apartment: "301", plate: "OUT1R23" } })).status, 201);
+  const a = await ckin(pkN.id, D(7), NJ); eq(a.status, 409); assert.match(a.json.error, /ocupada/); assert.ok(!a.text.includes("Outro"));
+  eq((await call("POST", "/api/admin/reservations", { jar: ADM, body: { startAt: iso(D(8), "00:00"), endAt: iso(D(9), "12:00"), status: "bloqueada", publicReason: "visita dos meus pais", notes: "privado-xyz" } })).status, 201);
+  const b = await ckin(pkN.id, D(8), NJ); eq(b.status, 409); assert.match(b.json.error, /visita dos meus pais/); assert.ok(!b.text.includes("privado-xyz"));
+  eq((await call("POST", "/api/admin/reservations", { jar: ADM, body: { startAt: iso(D(10), "12:00"), endAt: iso(D(11), "12:00"), status: "bloqueada" } })).status, 201);
+  const c = await ckin(pkN.id, D(10), NJ); eq(c.status, 409); assert.match(c.json.error, /bloqueado/); assert.ok(!/Motivo/.test(c.json.error));
+  eq((await minePk(NJ, pkN.id)).remaining, 29); eq((await db.query("select count(*)::int n from use_package_uses where package_id=$1", [pkN.id])).rows[0].n, 1); });
+await test("PACOTES: janela da DIÁRIA (06:00 → 10:30 do dia seguinte); diárias seguidas encostam (a segunda começa no fim da primeira); janelas seguem a configuração atual", async () => {
+  pkD = await newPackage(DIA, DJ, { planId: "diarias-30", priceCents: 50000 });
+  const a = await ckin(pkD.id, D(12), DJ); eq(a.status, 201, JSON.stringify(a.json)); eq(a.json.start, Z(D(12), "06:00")); eq(a.json.end, Z(D(13), "10:30"));
+  const b = await ckin(pkD.id, D(13), DJ); eq(b.status, 201, JSON.stringify(b.json)); eq(b.json.start, Z(D(13), "10:30")); eq(b.json.end, Z(D(14), "10:30"));
+  eq((await setCfg({ dayStartHour: 8, nightStartHour: 19, checkoutTime: "11:00" })).status, 200);
+  const c = await ckin(pkD.id, D(16), DJ); eq(c.status, 201); eq(c.json.start, Z(D(16), "08:00")); eq(c.json.end, Z(D(17), "11:00"));
+  const n = await ckin(pkN.id, D(18), NJ); eq(n.status, 201); eq(n.json.start, Z(D(18), "19:00")); eq(n.json.end, Z(D(19), "11:00"));
+  eq((await setCfg()).status, 200);
+  eq((await minePk(DJ, pkD.id)).remaining, 27); });
+await test("PACOTES: cancelar check-in FUTURO devolve o uso e NÃO cria crédito em dinheiro; repetir → 404; outro aparelho não cancela", async () => {
+  const credits = async () => (await db.query("select count(*)::int n from credits")).rows[0].n;
+  const before = await credits(); const O = {};
+  eq((await call("DELETE", `/api/pacotes/${pkN.id}/checkin/${ckN5}`, { jar: O })).status, 404);
+  eq((await call("DELETE", `/api/pacotes/${pkD.id}/checkin/${ckN5}`, { jar: DJ })).status, 404); // check-in de outro pacote
+  eq((await call("DELETE", `/api/pacotes/${pkN.id}/checkin/${ckN5}`, { jar: NJ })).status, 200);
+  eq((await call("DELETE", `/api/pacotes/${pkN.id}/checkin/${ckN5}`, { jar: NJ })).status, 404);
+  const row = await dbRow(ckN5); eq(row.status, "cancelada"); eq(row.total_cents, 0);
+  eq((await minePk(NJ, pkN.id)).remaining, 29); eq(await credits(), before);
+  eq((await db.query("select sum(amount)::int s from use_package_uses where reservation_id=$1", [ckN5])).rows[0].s, 0);
+  eq((await ckin(pkN.id, D(5), NJ)).status, 201); // o dia volta a ficar livre e aceita de novo
+  eq((await minePk(NJ, pkN.id)).remaining, 28); });
+await test("PACOTES: fluxos antigos no check-in — cancelar no editor devolve o uso sem crédito; reativar, mudar valor/taxa, recalcular, voltar para pendente, usar crédito e registrar pagamento são bloqueados; excluir devolve o uso", async () => {
+  const id = (await ckin(pkN.id, D(20), NJ)).json.id; const credits = (await db.query("select count(*)::int n from credits")).rows[0].n;
+  const patch = (body) => call("PATCH", `/api/admin/reservations/${id}`, { jar: ADM, body });
+  const blocked = async (r, re) => { eq(r.status, 400, JSON.stringify(r.json)); assert.match(r.json.error, re); };
+  await blocked(await patch({ totalCents: 1500 }), /pacote/); await blocked(await patch({ feeCents: 1000 }), /pacote/);
+  await blocked(await patch({ paymentStatus: "pendente" }), /pacote/);
+  await blocked(await patch({ endAt: iso(D(21), "14:00"), priceMode: "recalc" }), /avulso/);
+  await blocked(await call("POST", `/api/admin/reservations/${id}/credito`, { jar: ADM, body: { action: "usar" } }), /pacote/);
+  await blocked(await call("POST", `/api/admin/reservations/${id}/pagamento`, { jar: ADM, body: { receivedCents: 1500 } }), /pacote/);
+  eq((await patch({ endAt: iso(D(21), "11:30"), priceMode: "keep" })).status, 200); // ajustar horário: o valor continua R$ 0
+  let d = await detail(id); eq(d.total_cents, 0); eq(d.price_breakdown.packageUse.n, 3); eq(d.pkg.id, pkN.id); eq(d.charge.length, 0);
+  eq((await patch({ status: "cancelada" })).status, 200);
+  d = await detail(id); eq(d.total_cents, 0); eq((await minePk(NJ, pkN.id)).remaining, 28);
+  eq((await db.query("select count(*)::int n from credits")).rows[0].n, credits);
+  await blocked(await patch({ status: "confirmada" }), /novo check-in/);
+  const id2 = (await ckin(pkN.id, D(22), NJ)).json.id; eq((await minePk(NJ, pkN.id)).remaining, 27);
+  eq((await call("DELETE", `/api/admin/reservations/${id2}`, { jar: ADM })).status, 200);
+  eq((await minePk(NJ, pkN.id)).remaining, 28); eq((await db.query("select count(*)::int n from credits")).rows[0].n, credits); });
+await test("PACOTES: check-in de HOJE depois do início da janela é aceito (grava a janela inteira); dia já encerrado é recusado ao vizinho, mas o admin lança", async () => {
+  eq((await setCfg({ dayStartHour: 0 })).status, 200); // a diária de hoje começa 00:00 (já passou) e vai até 10:30 de amanhã
+  const r = await ckin(pkD.id, D(0), DJ); eq(r.status, 201, JSON.stringify(r.json)); eq(r.json.start, Z(D(0), "00:00")); eq(r.json.end, Z(D(1), "10:30"));
+  assert.ok(Date.parse(r.json.start) < Date.now());
+  const old = await ckin(pkD.id, D(-3), DJ); eq(old.status, 400); assert.match(old.json.error, /passou/);
+  const adm = await pact(pkD.id, { action: "checkin", day: D(-3) }); eq(adm.status, 201, JSON.stringify(adm.json)); eq((await dbRow(adm.json.id)).source, "admin");
+  eq((await setCfg()).status, 200);
+  eq((await ckin(pkD.id, D(61), DJ)).status, 400); }); // além da antecedência máxima (60)
+await test("PACOTES: ajuste manual (com motivo) não deixa saldo negativo; SEM SALDO recusa; VENCIDO recusa e estender a validade (com motivo) libera", async () => {
+  const J = {}; const p = await newPackage({ ...NOITE, name: "Pessoa Saldo", apartment: "1205", plate: "SAL1D23" }, J);
+  eq((await pact(p.id, { action: "ajustar", delta: -28 })).status, 400);                      // sem motivo
+  eq((await pact(p.id, { action: "ajustar", delta: -28, note: "teste de saldo" })).status, 200);
+  const neg = await pact(p.id, { action: "ajustar", delta: -3, note: "demais" }); eq(neg.status, 400); assert.match(neg.json.error, /negativo/);
+  eq((await ckin(p.id, D(24), J)).status, 201); eq((await ckin(p.id, D(25), J)).status, 201);
+  const none = await ckin(p.id, D(26), J); eq(none.status, 400); assert.match(none.json.error, /usos/);
+  eq((await minePk(J, p.id)).state, "esgotado");
+  await db.query("update use_packages set valid_until = $2 where id = $1", [pkD.id, D(-1)]);
+  eq((await minePk(DJ, pkD.id)).state, "expirado");
+  const ex = await ckin(pkD.id, D(27), DJ); eq(ex.status, 400); assert.match(ex.json.error, /vale até/);
+  eq((await pact(pkD.id, { action: "estender", validUntil: D(-2), note: "voltar" })).status, 400);
+  eq((await pact(pkD.id, { action: "estender", validUntil: D(40), note: "viajou 2 semanas" })).status, 200);
+  eq((await ckin(pkD.id, D(27), DJ)).status, 201);
+  assert.ok((await pkOf(pkD.id)).events.some((e) => e.action === "pacote_validade_estendida" && e.details.motivo === "viajou 2 semanas"));
+  assert.ok((await pkOf(p.id)).events.some((e) => e.action === "pacote_ajuste" && e.details.usos === -28)); });
+await test("PACOTES: CONCORRÊNCIA — 5 check-ins ao mesmo tempo (dias diferentes) no ÚLTIMO uso: 1 vence, o resto é recusado, saldo nunca negativo", async () => {
+  const J = {}; const p = await newPackage({ ...NOITE, name: "Pessoa Corrida", apartment: "1206", plate: "COR1D23" }, J);
+  eq((await pact(p.id, { action: "ajustar", delta: -29, note: "sobra 1" })).status, 200);
+  const rs = await Promise.all([30, 31, 32, 33, 34].map((n, i) => ckin(p.id, D(n), J, `9.9.9.${i}`)));
+  const st = rs.map((r) => r.status).sort(); eq(st.filter((s) => s === 201).length, 1, st.join()); eq(st.filter((s) => s === 400).length, 4, st.join());
+  eq((await minePk(J, p.id)).remaining, 0);
+  eq((await db.query("select count(*)::int n from reservations where package_id=$1 and deleted_at is null and status <> 'cancelada'", [p.id])).rows[0].n, 1); });
+await test("PACOTES: PIX copia e cola com o valor COBRADO do pacote; aviso quando falta nome/cidade do PIX; cobrança no WhatsApp registrada; código novo invalida o antigo", async () => {
+  const x = await pkOf(pkN.id); assert.ok(x.pixCode.includes("5406270.00"), x.pixCode); assert.ok(x.pixCode.includes("br.gov.bcb.pix")); eq((await overview()).pix.missing.length, 0);
+  eq((await pact(pkN.id, { action: "cobranca" })).status, 200); assert.ok((await pkOf(pkN.id)).events.some((e) => e.action === "pacote_cobranca_aberta"));
+  eq((await setCfg({}, { key: PIXCFG.key, name: "", city: "" })).status, 200);
+  const o = await overview(); assert.ok(o.pix.missing.includes("nome do recebedor") && o.pix.missing.includes("cidade")); eq(o.packages.find((p) => p.id === pkN.id).pixCode, null);
+  eq((await setCfg()).status, 200);
+  const nc = await pact(pkN.id, { action: "novo_codigo" }); eq(nc.status, 200);
+  eq((await linkPk(pkN.code, {})).status, 404); const J = {}; eq((await linkPk(nc.json.code, J)).status, 200); eq((await minePk(J, pkN.id)).remaining, 28);
+  eq((await minePk(NJ, pkN.id)).remaining, 28); }); // o aparelho que já estava ligado continua ligado
+await test("PACOTES: RESUMO do mês soma o pacote PAGO uma vez (pela data do pagamento) e o pendente em 'a receber'; check-ins de R$ 0 não somam de novo", async () => {
+  const P = await newPackage({ ...DIA, name: "Pessoa Pendente", apartment: "1207", plate: "PEN1D23" }, {}, { planId: "diarias-30", priceCents: 55000 }, false);
+  let S; try { S = await import("../lib/summary.ts"); } catch { console.log("      (Node sem suporte a importar .ts: conta do resumo ignorada)"); }
+  const rows = (await call("GET", "/api/admin/reservations", { jar: ADM })).json, pk = (await overview()).packages;
+  for (const r of rows.filter((r) => r.package_id)) eq(r.total_cents, 0);
+  const m = new Date(Date.now() - 3 * 3600000).toISOString().slice(0, 7);
+  const paid = pk.filter((p) => p.paymentStatus === "pago").reduce((t, p) => t + p.priceCents, 0);
+  eq(paid, 27000 + 50000 + 30000 + 30000); // os quatro pagos nesta seção, cada um uma vez, pelo valor cobrado
+  if (!S) return;
+  const t = S.monthTotals(m, rows, [], pk);
+  const resOnly = S.monthTotals(m, rows, [], []);
+  eq(t.packagesReceived, paid); eq(t.received, resOnly.received + paid); eq(t.packagesPending, 55000); eq(t.pending, resOnly.pending + 55000);
+  assert.ok(pk.find((p) => p.id === P.id)); });
+await test("PACOTES: cancelar o pacote cancela os check-ins futuros (uso volta, sem crédito) e não tem volta; backup JSON/CSV inclui pacotes, usos e a coluna de pacote", async () => {
+  const futuros = (await db.query("select id from reservations where package_id=$1 and status='confirmada' and start_at > now() and deleted_at is null", [pkD.id])).rows.map((r) => r.id);
+  assert.ok(futuros.length >= 1); const credits = (await db.query("select count(*)::int n from credits")).rows[0].n;
+  eq((await pact(pkD.id, { action: "cancelar" })).status, 400); // sem motivo
+  eq((await pact(pkD.id, { action: "cancelar", note: "desistiu" })).status, 200);
+  for (const id of futuros) eq((await dbRow(id)).status, "cancelada");
+  eq((await minePk(DJ, pkD.id)).state, "cancelado"); eq((await ckin(pkD.id, D(28), DJ)).status, 400);
+  eq((await db.query("select count(*)::int n from credits")).rows[0].n, credits);
+  await assert.rejects(db.query("update use_packages set status = 'ativo' where id = $1", [pkD.id]));
+  await assert.rejects(db.query("update use_package_uses set amount = 5 where package_id = $1", [pkD.id]));
+  const j = (await call("GET", "/api/admin/export", { jar: ADM })).json;
+  assert.ok(j.usePackages.some((p) => p.id === pkN.id && p.price_cents === 27000)); assert.ok(!("access_hash" in j.usePackages[0]));
+  assert.ok(j.usePackageUses.some((u) => u.kind === "devolucao")); assert.ok(j.reservations.some((r) => r.package_id === pkN.id));
+  assert.ok(j.events.some((e) => e.package_id === pkN.id));
+  const csv = (await call("GET", "/api/admin/export?format=csv", { jar: ADM })).text; assert.ok(csv.split("\r\n")[0].includes('"pacote"')); assert.ok(csv.includes(pkN.id)); });
+await test("PACOTES: BOLA — cookie adulterado não dá acesso; vizinho não anexa comprovante em pacote alheio nem depois de pago; rota de comprovante é só do admin", async () => {
+  const forged = { viz: await tok("neighbor", { pks: [pkN.id] }, new TextEncoder().encode("z".repeat(40))) };
+  eq((await call("GET", "/api/pacotes", { jar: forged })).json.length, 0); eq((await ckin(pkN.id, D(35), forged)).status, 404);
+  const f = () => { const x = new FormData(); x.append("file", new Blob([JPEG()]), "c.jpg"); return x; };
+  eq((await call("POST", `/api/pacotes/${pkN.id}/comprovante`, { form: f(), jar: DJ })).status, 404);
+  eq((await call("POST", `/api/pacotes/${pkN.id}/comprovante`, { form: f(), jar: NJ })).status, 400); // já pago
+  eq((await call("POST", `/api/admin/pacotes/${pkN.id}/comprovante`, { form: f(), jar: ADM })).status, 201);
+  const rid = (await pkOf(pkN.id)).receipts.at(-1).id;
+  eq((await call("GET", `/api/admin/package-receipts/${rid}`)).status, 401); eq((await call("GET", `/api/admin/package-receipts/${rid}`, { jar: ADM })).status, 200);
+  eq((await call("GET", "/api/admin/pacotes")).status, 401); eq((await call("POST", `/api/admin/pacotes/${pkN.id}`, { body: { action: "pagar" } })).status, 401); });
+await test("PACOTES: migração 2026-12-09-pacotes.sql pode rodar de novo sem erro e sem mudar dados", async () => {
+  const sqlText = (await import("node:fs")).readFileSync("db/migrations/2026-12-09-pacotes.sql", "utf8");
+  const before = (await db.query("select count(*)::int n from use_packages")).rows[0].n;
+  await db.query(sqlText); await db.query(sqlText);
+  eq((await db.query("select count(*)::int n from use_packages")).rows[0].n, before); });
 console.log(`\n${pass} passaram, ${fail} falharam`); await db.end(); process.exit(fail ? 1 : 0);
