@@ -35,6 +35,8 @@ function describe(e: any) {
   if (e.action === "credito_devolvido") return `Crédito devolvido para a pessoa: ${brl(d.valor_cents)}`;
   if (e.action === "credito_lancado") return `Crédito avulso lançado: ${brl(d.valor_cents)}${d.obs ? ` • ${d.obs}` : ""}`;
   if (e.action === "credito_baixa") return `Baixa de crédito: ${brl(d.valor_cents)}${d.obs ? ` • ${d.obs}` : ""}`;
+  if (e.action === "pacote_uso_consumido") return `Check-in de pacote (dia ${String(d.dia ?? "").split("-").reverse().join("/")}) • uso ${d.uso} de ${d.de}`;
+  if (e.action === "pacote_uso_devolvido") return "Check-in cancelado: o uso voltou para o pacote";
   if (e.action === "editada") return Object.entries<any>(d.changes ?? {}).map(([k, v]) => `${k}: ${v.from ?? "—"} → ${v.to ?? "—"}`).join(" • ") + (d.preco ? ` (valor ${d.preco})` : "");
   return e.action;
 }
@@ -93,7 +95,7 @@ export default function Editor({ mode, onClose, onSaved, onOpen }: { mode: Mode;
       const body: any = { startAt: fromLocalInput(f.startAt), endAt: fromLocalInput(f.endAt), status: status ?? f.status, name: f.name, apartment: f.apartment, carBrand: f.carBrand, carModel: f.carModel, carColor: f.carColor, plate: f.plate, phone: f.phone, notes: f.notes };
       if ((status ?? f.status) === "bloqueada") body.publicReason = f.publicReason;
       if (mode.id && valueEdited) body.totalCents = cents(f.total);
-      if (mode.id && timesChanged && !valueEdited) body.priceMode = priceMode;
+      if (mode.id && timesChanged && !valueEdited) body.priceMode = detail?.package_id ? "keep" : priceMode; // pacote: nunca recalcula
       if (!mode.id && f.total !== "") body.totalCents = cents(f.total);
       if ((!mode.id && feeCents > 0) || feeEdited) body.feeCents = feeCents;
       if (paymentStatus) body.paymentStatus = paymentStatus;
@@ -158,6 +160,7 @@ export default function Editor({ mode, onClose, onSaved, onOpen }: { mode: Mode;
   }
 
   const block = f.status === "bloqueada";
+  const pkgRes = !!detail?.package_id; // check-in de pacote de usos: R$ 0, o dinheiro é do pacote
   return (
     <div className="fixed inset-0 z-10 flex items-end justify-center bg-asfalto/60 sm:items-center" role="dialog" aria-modal="true">
       <div className="flex max-h-[94dvh] w-full max-w-2xl flex-col overflow-hidden rounded-t-2xl bg-white sm:rounded-2xl">
@@ -178,10 +181,11 @@ export default function Editor({ mode, onClose, onSaved, onOpen }: { mode: Mode;
             <label className="col-span-2 sm:col-span-1">Entrada<input type="datetime-local" className={inp} value={f.startAt} onChange={set("startAt")} /></label>
             <label className="col-span-2 sm:col-span-1">Saída<input type="datetime-local" className={inp} value={f.endAt} onChange={set("endAt")} /></label>
             <label>Status gravado<select className={inp} value={f.status} onChange={set("status")}>{STATUSES.map((s) => <option key={s}>{s}</option>)}</select>{detail && effectiveStatus(detail) !== f.status && <span className="text-xs text-asfalto/60">Exibido como “{effectiveStatus(detail).replace("_", " ")}” (automático, pelo horário; nada é alterado no registro)</span>}</label>
-            {!block && cancelledSaved && <p className="col-span-2 rounded-xl bg-concreto p-3 text-sm">Reserva cancelada: <b>sem cobrança</b> (valor zerado).{f.status !== "cancelada" ? ` Ao salvar com outro status, o valor ${prevValue ? `volta para ${brl(prevValue)}` : "é recalculado com os preços atuais"}.` : prevValue ? ` Valor antes do cancelamento: ${brl(prevValue)}.` : ""}</p>}
+            {pkgRes && <p className="col-span-2 rounded-xl border border-livre/40 bg-livre/10 p-3 text-sm">Check-in do pacote <b>{detail.pkg?.planName}</b>{detail.price_breakdown?.packageUse ? ` (uso ${detail.price_breakdown.packageUse.n} de ${detail.price_breakdown.packageUse.of})` : ""}. Vale <b>R$ 0</b>: o pagamento é do pacote (painel <b>Pacotes</b>). Cancelar devolve o uso ao pacote e não gera crédito. Passou do check-out? Registre o excedente numa reserva separada a partir do fim desta.</p>}
+            {!block && cancelledSaved && !pkgRes && <p className="col-span-2 rounded-xl bg-concreto p-3 text-sm">Reserva cancelada: <b>sem cobrança</b> (valor zerado).{f.status !== "cancelada" ? ` Ao salvar com outro status, o valor ${prevValue ? `volta para ${brl(prevValue)}` : "é recalculado com os preços atuais"}.` : prevValue ? ` Valor antes do cancelamento: ${brl(prevValue)}.` : ""}</p>}
             {!block && !cancelledSaved && f.status === "cancelada" && mode.id && <p className="col-span-2 rounded-xl border border-ocupado/40 bg-ocupado/5 p-3 text-sm">Ao salvar como cancelada, o valor vai a <b>R$ 0,00</b> e a reserva deixa de ficar pendente.{detail?.payment_status === "pago" ? " O que já foi pago vira crédito da pessoa." : ""}</p>}
-            {!block && !cancelledSaved && <label>Valor do uso (R$){mode.id ? "" : " — vazio = calcular"}<input type="number" step="0.01" className={inp} value={f.total} onChange={set("total")} /></label>}
-            {!block && !cancelledSaved && (
+            {!block && !cancelledSaved && !pkgRes && <label>Valor do uso (R$){mode.id ? "" : " — vazio = calcular"}<input type="number" step="0.01" className={inp} value={f.total} onChange={set("total")} /></label>}
+            {!block && !cancelledSaved && !pkgRes && (
               <div className="col-span-2 rounded-xl border border-asfalto/15 p-3">
                 <label className="flex items-center gap-2 font-medium"><input type="checkbox" checked={feeOn} onChange={(e) => { setFeeOn(e.target.checked); if (e.target.checked && !Number(f.fee)) setF((p) => ({ ...p, fee: defaultFee })); }} /> Taxa por estacionar sem agendar</label>
                 {feeOn && <label className="mt-2 block text-sm">Valor da taxa (R$) — somado ao uso e mostrado separado na cobrança<input type="number" step="0.01" min={0} className={inp + " max-w-40"} value={f.fee} onChange={set("fee")} /></label>}
@@ -202,7 +206,8 @@ export default function Editor({ mode, onClose, onSaved, onOpen }: { mode: Mode;
 
           {mode.id && detail && !timesChanged && !block && !cancelledSaved && <div className="rounded-xl bg-concreto p-3"><PriceBreakdown breakdown={detail.price_breakdown} chargedCents={detail.total_cents - (detail.fee_cents ?? 0)} />
             {detail.fee_cents > 0 && <p className="mt-1 text-sm">+ Taxa por estacionar sem agendar: <b>{brl(detail.fee_cents)}</b> • Total cobrado: <b>{brl(detail.total_cents)}</b></p>}</div>}
-          {mode.id && detail && timesChanged && !valueEdited && !block && (
+          {mode.id && detail && timesChanged && pkgRes && <p className="rounded-xl border border-faixa bg-faixa/10 p-3 text-sm">Horário alterado: o check-in continua valendo <b>R$ 0</b> (não é recalculado como avulso).</p>}
+          {mode.id && detail && timesChanged && !valueEdited && !block && !pkgRes && (
             <fieldset className="rounded-xl border border-faixa bg-faixa/10 p-3">
               <legend className="px-1 font-semibold">Horário alterado — e o valor?</legend>
               <p className="text-sm">Valor do uso contratado: <b>{brl(detail.total_cents - (detail.fee_cents ?? 0))}</b>{detail.fee_cents > 0 ? ` (+ taxa ${brl(detail.fee_cents)}, que se mantém)` : ""}. {newQuote !== null ? <>O novo horário resultaria em <b>{brl(newQuote)}</b> com os preços atuais.</> : "Calculando…"}</p>
@@ -218,7 +223,7 @@ export default function Editor({ mode, onClose, onSaved, onOpen }: { mode: Mode;
                   <a key={c.id} href={`/api/admin/receipts/${c.id}`} target="_blank" className="block w-24 text-center text-xs underline">Comprovante</a>))}</div>}
               </div>
             )}
-            {!block && !cancelledSaved && (
+            {!block && !cancelledSaved && !pkgRes && (
               <div className={`rounded-xl border p-3 ${detail.payment_status === "pago" ? "border-livre bg-livre/10" : "border-faixa bg-faixa/10"}`}>
                 <div className="flex flex-wrap items-center gap-2">
                   <h3 className="mr-auto font-semibold">Pagamento: {detail.payment_status === "pago" ? <span className="text-livre">pago{detail.paid_at ? ` em ${fmtDT(detail.paid_at)}` : ""}</span> : "pendente"}</h3>
@@ -250,7 +255,7 @@ export default function Editor({ mode, onClose, onSaved, onOpen }: { mode: Mode;
                 )}
               </div>
             )}
-            {!block && !cancelledSaved && detail.credit && (
+            {!block && !cancelledSaved && !pkgRes && detail.credit && (
               <div className="rounded-xl border border-asfalto/15 p-3">
                 <h3 className="font-semibold">Crédito desta pessoa: <span className={detail.credit.balanceCents > 0 ? "text-livre" : ""}>{brl(detail.credit.balanceCents)}</span></h3>
                 <p className="text-xs text-asfalto/60">Dono do crédito = mesmo nome e mesmo apartamento ou placa. O crédito paga sozinho as reservas pendentes dela (menos as com comprovante a conferir).</p>
@@ -291,7 +296,7 @@ export default function Editor({ mode, onClose, onSaved, onOpen }: { mode: Mode;
           {mode.id && !block && <>
             <button disabled={busy} onClick={() => save("confirmada")} className="rounded-lg border border-livre px-3 py-2.5 text-livre">Confirmar</button>
             <button disabled={busy} onClick={() => save("irregular")} className="rounded-lg border border-faixa px-3 py-2.5">Marcar irregular</button>
-            {detail?.status !== "cancelada" && <button disabled={busy} onClick={() => confirm(`Cancelar esta reserva? O valor vai a R$ 0,00 e ela deixa de ficar pendente.${detail?.payment_status === "pago" ? " O que já foi pago vira crédito da pessoa." : ""}`) && save("cancelada")} className="rounded-lg border border-ocupado px-3 py-2.5 text-ocupado">Cancelar</button>}
+            {detail?.status !== "cancelada" && <button disabled={busy} onClick={() => confirm(pkgRes ? "Cancelar este check-in de pacote? O uso volta para o pacote (sem crédito em dinheiro)." : `Cancelar esta reserva? O valor vai a R$ 0,00 e ela deixa de ficar pendente.${detail?.payment_status === "pago" ? " O que já foi pago vira crédito da pessoa." : ""}`) && save("cancelada")} className="rounded-lg border border-ocupado px-3 py-2.5 text-ocupado">Cancelar</button>}
           </>}
           {mode.id && <button onClick={remove} className="px-3 py-2.5 text-ocupado underline">Excluir</button>}
           <button onClick={dirty ? onSaved : onClose} className="ml-auto px-3 py-2.5">Fechar</button>

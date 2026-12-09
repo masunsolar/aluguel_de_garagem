@@ -58,6 +58,7 @@ export default function Settings({ onSaved, initial }: { onSaved?: () => void; i
       </fieldset>
       <label>Check-out até<input type="time" className={input} value={s.pricing.checkoutTime ?? "10:30"} onChange={(e) => setS({ ...s, pricing: { ...s.pricing, checkoutTime: e.target.value } })} /></label>
       <p className="w-full text-xs text-asfalto/60">Quem pernoita e sai até o check-out não paga a manhã. O dia continua começando no horário acima. Para desligar, use o mesmo horário do início do dia.</p>
+      <Plans plans={s.packagePlans ?? []} onChange={(packagePlans) => setS({ ...s, packagePlans })} />
       <fieldset className="w-full rounded-lg border border-asfalto/15 p-3">
         <legend className="px-1 text-sm">PIX para pagamento (vizinhos veem esta chave)</legend>
         <div className="flex flex-wrap gap-3">
@@ -86,7 +87,34 @@ export default function Settings({ onSaved, initial }: { onSaved?: () => void; i
       </fieldset>
       <button disabled={saving} className="rounded-lg bg-asfalto px-4 py-2.5 text-white disabled:cursor-wait disabled:opacity-60">{saving ? "Salvando…" : "Salvar"}</button>
       {msg && <span role="status">{msg}</span>}
-      {s.history?.length > 0 && <details className="w-full text-sm"><summary className="cursor-pointer">Histórico de alterações</summary><ul className="mt-1 space-y-1">{s.history.map((h: any, i: number) => <li key={i}>{fmtDT(h.created_at)} — {({ pricing: "preços/check-out", pix: "PIX", booking: "reservas/horários", charge_template: "mensagem de cobrança", finance: "custo mensal", fees: "taxa sem agendamento" } as Record<string, string>)[h.details.chave] ?? "nome"}: {JSON.stringify(h.details.de)} → {JSON.stringify(h.details.para)}</li>)}</ul></details>}
+      {s.history?.length > 0 && <details className="w-full text-sm"><summary className="cursor-pointer">Histórico de alterações</summary><ul className="mt-1 space-y-1">{s.history.map((h: any, i: number) => <li key={i}>{fmtDT(h.created_at)} — {({ pricing: "preços/check-out", pix: "PIX", booking: "reservas/horários", charge_template: "mensagem de cobrança", finance: "custo mensal", fees: "taxa sem agendamento", package_plans: "planos de pacote" } as Record<string, string>)[h.details.chave] ?? "nome"}: {h.details.chave === "package_plans" ? "alterados" : <>{JSON.stringify(h.details.de)} → {JSON.stringify(h.details.para)}</>}</li>)}</ul></details>}
     </form>
+  );
+}
+
+// Planos de pacote de usos (ex.: 30 pernoites). Mudar um plano só vale para vendas NOVAS: cada venda guarda a própria foto.
+type Plan = { id: string; name: string; kind: "pernoite" | "diaria"; uses: number; priceCents: number; minPriceCents: number; validityDays: number; active: boolean };
+const reais = (c: number) => (c / 100).toFixed(2);
+const toCents = (v: string) => Math.round(Number(v) * 100) || 0;
+function Plans({ plans, onChange }: { plans: Plan[]; onChange: (p: Plan[]) => void }) {
+  const set = (i: number, patch: Partial<Plan>) => onChange(plans.map((p, j) => (j === i ? { ...p, ...patch } : p)));
+  const small = "mt-1 block w-24 rounded-lg border border-asfalto/20 bg-white px-2 py-1.5";
+  return (
+    <fieldset className="w-full rounded-lg border border-asfalto/15 p-3">
+      <legend className="px-1 text-sm">Pacotes de usos (vendidos por você no painel Pacotes)</legend>
+      <div className="space-y-2">{plans.map((p, i) => (
+        <div key={p.id} className={`flex flex-wrap items-end gap-2 rounded-lg p-2 ${p.active ? "bg-concreto" : "bg-concreto/50 opacity-70"}`}>
+          <label className="text-sm">Nome<input className={small + " w-36"} maxLength={60} value={p.name} onChange={(e) => set(i, { name: e.target.value })} /></label>
+          <label className="text-sm">Tipo<select className={small + " w-32"} value={p.kind} onChange={(e) => set(i, { kind: e.target.value as Plan["kind"] })}>
+            <option value="pernoite">pernoite</option><option value="diaria">diária</option></select></label>
+          <label className="text-sm">Usos<input type="number" min={1} max={365} className={small + " w-20"} value={p.uses} onChange={(e) => set(i, { uses: Number(e.target.value) })} /></label>
+          <label className="text-sm">Preço (R$)<input type="number" step="0.01" min={1} className={small} value={reais(p.priceCents)} onChange={(e) => set(i, { priceCents: toCents(e.target.value) })} /></label>
+          <label className="text-sm">Mínimo c/ desconto (R$)<input type="number" step="0.01" min={1} className={small} value={reais(p.minPriceCents)} onChange={(e) => set(i, { minPriceCents: toCents(e.target.value) })} /></label>
+          <label className="text-sm">Validade (dias)<input type="number" min={1} max={365} className={small + " w-20"} value={p.validityDays} onChange={(e) => set(i, { validityDays: Number(e.target.value) })} /></label>
+          <label className="flex items-center gap-1 pb-2 text-sm"><input type="checkbox" checked={p.active} onChange={(e) => set(i, { active: e.target.checked })} /> à venda</label>
+        </div>))}</div>
+      <button type="button" className="mt-2 text-sm underline" onClick={() => onChange([...plans, { id: `plano-${Date.now().toString(36)}`, name: "Novo plano", kind: "pernoite", uses: 10, priceCents: 10000, minPriceCents: 10000, validityDays: 30, active: false }])}>+ Adicionar plano</button>
+      <p className="mt-2 text-xs text-asfalto/60">Pernoite = do início da noite até o check-out do dia seguinte. Diária = do início do dia até o check-out do dia seguinte (horários acima). Fim de semana e feriado valem igual. Mudar um plano não muda vendas já feitas (cada venda guarda o preço cobrado e o plano daquele dia). Para tirar um plano de venda, desmarque “à venda”.</p>
+    </fieldset>
   );
 }

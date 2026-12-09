@@ -1,5 +1,6 @@
 import { Fragment } from "react";
 import { PACKAGE_LABEL, brl, summarize, type PriceBreakdown as Breakdown } from "@/lib/pricing";
+import { PACKAGE_KIND_LABEL, type PackageUseInfo } from "@/lib/packages";
 
 // start/end chegam como horário de Brasília "YYYY-MM-DDTHH:mm": formata sem passar por Date (sem risco de fuso)
 const dm = (s: string) => `${s.slice(8, 10)}/${s.slice(5, 7)}`;
@@ -7,7 +8,9 @@ const hm = (s: string) => s.slice(11, 16);
 const range = (a: string, b: string) => (a.slice(0, 10) === b.slice(0, 10) ? `${dm(a)} ${hm(a)} → ${hm(b)}` : `${dm(a)} ${hm(a)} → ${dm(b)} ${hm(b)}`);
 
 /** Tabela "o que foi contabilizado". `chargedCents` = valor realmente cobrado (se diferente do cálculo, avisa). */
-export default function PriceBreakdown({ breakdown, chargedCents, className = "" }: { breakdown: Breakdown | null | undefined; chargedCents?: number; className?: string }) {
+export default function PriceBreakdown({ breakdown, chargedCents, className = "" }: { breakdown: (Breakdown & { packageUse?: PackageUseInfo }) | null | undefined; chargedCents?: number; className?: string }) {
+  const u = breakdown?.packageUse; // check-in de pacote de usos: R$ 0 aqui, o valor está no pacote
+  if (u) return <div className={`text-sm ${className}`}><b>{PACKAGE_KIND_LABEL[u.kind]} do pacote “{u.plan}”</b> • uso {u.n} de {u.of} • {brl(0)} (pago no pacote)</div>;
   if (!breakdown?.periods?.length) return null;
   const charged = breakdown.periods.filter((p) => !p.waived);
   const days = charged.filter((p) => p.kind === "dia").length, nights = charged.length - days;

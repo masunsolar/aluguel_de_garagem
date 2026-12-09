@@ -82,5 +82,37 @@ export const settingsSchema = z.object({ pix: pixSchema.optional(), pricing: pri
   // Taxa sugerida para quem estaciona sem agendar (R$). Ausente = não mexe.
   noBookingFee: z.number().min(0).max(10000).optional(),
   timeStepMinutes: z.union([z.literal(5), z.literal(10), z.literal(30)]).optional(),
+  // Planos de pacote de usos. Ausente = não mexe. (Validado por packagePlansSchema na rota.)
+  packagePlans: z.array(z.unknown()).max(20).optional(),
   chargeTemplate: z.string().max(1500).regex(/^[^\u0000-\u0008\u000b-\u001f]*$/, "Caracteres inválidos na mensagem.").optional() });
 export const isUuid = (v: string) => z.string().uuid().safeParse(v).success;
+
+// ----- Pacotes de usos -----
+const day = date.refine((v) => !Number.isNaN(Date.parse(`${v}T12:00:00Z`)) && new Date(`${v}T12:00:00Z`).toISOString().slice(0, 10) === v, "Data inválida.");
+const reason = z.string().trim().min(3, "Informe o motivo.").max(300).regex(/^[^\u0000-\u0008\u000b-\u001f<>]*$/, "Caracteres inválidos");
+export const packagePlanSchema = z.object({
+  id: z.string().regex(/^[a-z0-9-]{1,40}$/, "Identificador do plano inválido."),
+  name: clean(60, 2), kind: z.enum(["pernoite", "diaria"]),
+  uses: z.number().int().min(1).max(365), validityDays: z.number().int().min(1).max(365),
+  priceCents: z.number().int().min(100).max(10_000_000), minPriceCents: z.number().int().min(100).max(10_000_000), active: z.boolean(),
+}).refine((p) => p.minPriceCents <= p.priceCents, { message: "O preço mínimo (com desconto) não pode passar do preço de tabela." });
+export const packagePlansSchema = z.array(packagePlanSchema).max(20)
+  .refine((l) => new Set(l.map((p) => p.id)).size === l.length, { message: "Dois planos com o mesmo identificador." });
+// Venda: o admin escolhe o plano, a pessoa e o preço COBRADO (pode dar desconto até o mínimo do plano).
+export const packageSaleSchema = z.object({
+  planId: z.string().regex(/^[a-z0-9-]{1,40}$/), priceCents: z.number().int().min(100).max(10_000_000),
+  validUntil: day.optional(), // vazio = hoje + validade do plano
+  name: clean(80, 2), apartment: txt(20), plate: plate.nullish().or(z.literal("")), phone: phone.nullish(),
+  carBrand: txt(40), carModel: txt(40), carColor: txt(30), notes: txt(300),
+});
+export const packageCheckinSchema = z.object({ day });
+export const packageActionSchema = z.discriminatedUnion("action", [
+  z.object({ action: z.literal("pagar") }),
+  z.object({ action: z.literal("checkin"), day }),
+  z.object({ action: z.literal("cancelar_checkin"), reservationId: z.string().uuid() }),
+  z.object({ action: z.literal("ajustar"), delta: z.number().int().min(-365).max(365).refine((n) => n !== 0, "Informe quantos usos somar ou tirar."), note: reason }),
+  z.object({ action: z.literal("estender"), validUntil: day, note: reason }),
+  z.object({ action: z.literal("cancelar"), note: reason }),
+  z.object({ action: z.literal("novo_codigo") }),
+  z.object({ action: z.literal("cobranca") }),
+]);

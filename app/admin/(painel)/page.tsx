@@ -4,6 +4,8 @@ import Editor, { type Mode } from "@/components/admin/Editor";
 import Settings from "@/components/admin/Settings";
 import Agenda from "@/components/admin/Agenda";
 import Credits from "@/components/admin/Credits";
+import Packages from "@/components/admin/Packages";
+import type { PackageMoney } from "@/lib/summary";
 import { MonthSummary, REVENUE, Today } from "@/components/admin/Summary";
 import { api, fmtDT } from "@/lib/client";
 import { brl } from "@/lib/pricing";
@@ -25,6 +27,10 @@ export default function Painel() {
     setCredLots(c.people.flatMap((p: any) => p.lots));
   }).catch(() => {}), []);
   useEffect(() => { loadCred(); }, [loadCred]);
+  const [pkOpen, setPkOpen] = useState(false); const [pkMoney, setPkMoney] = useState<PackageMoney[]>([]); // pacotes de usos (resumo do mês)
+  const loadPk = useCallback(() => api("/api/admin/pacotes").then((x) => setPkMoney(x.packages)).catch(() => {}), []);
+  useEffect(() => { loadPk(); }, [loadPk]);
+  const pkPending = pkMoney.filter((p) => p.paymentStatus !== "pago" && p.status !== "cancelado").length;
   const load = useCallback(() => api("/api/admin/reservations").then((r) => { setRows(r); setLoadErr(""); }).catch((e) => setLoadErr(e.message)), []);
   const loadCost = useCallback(() => api("/api/admin/settings").then((c) => { setSettings(c); setMonthlyCost(c.monthlyCost ?? 200); }).catch(() => {}), []);
   useEffect(() => { load(); loadCost(); }, [load, loadCost]);
@@ -57,13 +63,16 @@ export default function Painel() {
         </details>
         <button onClick={() => setCredOpen(!credOpen)} className={`rounded-lg border px-4 py-2.5 ${credPending ? "border-faixa bg-faixa/20 font-semibold" : "border-asfalto/30"}`}>
           Créditos{credPending > 0 && <span className="ml-1 rounded-full bg-faixa px-2 py-0.5 text-sm">{credPending}</span>}</button>
+        <button onClick={() => setPkOpen(!pkOpen)} aria-expanded={pkOpen} className={`rounded-lg border px-4 py-2.5 ${pkPending ? "border-faixa bg-faixa/20 font-semibold" : "border-asfalto/30"}`}
+          title={pkPending ? "Pacotes aguardando pagamento" : undefined}>Pacotes{pkPending > 0 && <span className="ml-1 rounded-full bg-faixa px-2 py-0.5 text-sm">{pkPending}</span>}</button>
         <button onClick={() => setCfg(!cfg)} aria-expanded={cfg} className="rounded-lg border border-asfalto/30 px-4 py-2.5">Configurações</button>
         <button disabled={leaving} onClick={async () => { setLeaving(true); try { await api("/api/admin/login", "DELETE"); location.href = "/admin/login"; } catch { setLeaving(false); } }} className="px-3 py-2.5 underline disabled:cursor-wait disabled:opacity-60">{leaving ? "Saindo…" : "Sair"}</button>
       </header>
       {cfg && <Settings key={settings ? "ok" : "wait"} initial={settings} onSaved={loadCost} />}
       {credOpen && <Credits onChanged={() => { load(); loadCred(); }} />}
+      {pkOpen && <Packages onChanged={() => { load(); loadPk(); }} />}
       {rows && <Today rows={rows} onOpen={(id) => setMode({ id })} />}
-      {rows && <MonthSummary rows={rows} monthlyCost={monthlyCost} credits={credLots} />}
+      {rows && <MonthSummary rows={rows} monthlyCost={monthlyCost} credits={credLots} packages={pkMoney} />}
       {rows && <Agenda rows={rows} onOpen={(id) => setMode({ id })} />}
 
       <section className="flex flex-wrap items-end gap-3 rounded-2xl bg-white p-4">
@@ -92,7 +101,8 @@ export default function Painel() {
             </div>
             {r.photo_count > 0 && <span className="text-sm text-asfalto/60">📷 {r.photo_count}</span>}
             {r.status === "cancelada" && <span className="rounded-full bg-asfalto/10 px-3 py-1 text-sm text-asfalto/60">sem cobrança</span>}
-            {!["bloqueada", "cancelada"].includes(r.status) && <span className={`rounded-full px-3 py-1 text-sm ${r.payment_status === "pago" ? "bg-livre/15 text-livre" : r.receipt_count > 0 ? "bg-faixa/40" : "bg-faixa/20"}`}>
+            {r.package_id && <span className="rounded-full bg-livre/15 px-3 py-1 text-sm text-livre">pacote{r.price_breakdown?.packageUse ? ` • uso ${r.price_breakdown.packageUse.n}/${r.price_breakdown.packageUse.of}` : ""}</span>}
+            {!["bloqueada", "cancelada"].includes(r.status) && !r.package_id && <span className={`rounded-full px-3 py-1 text-sm ${r.payment_status === "pago" ? "bg-livre/15 text-livre" : r.receipt_count > 0 ? "bg-faixa/40" : "bg-faixa/20"}`}>
               {r.payment_status === "pago" ? "pago" : r.receipt_count > 0 ? "🧾 comprovante a conferir" : r.credit_cents > 0 ? `pago em parte • falta ${brl(r.total_cents - r.credit_cents)}` : "pagamento pendente"}</span>}
             {r.source === "admin" && <span className="text-sm text-asfalto/60">manual</span>}
             <span className="font-semibold">{brl(r.total_cents)}{r.fee_cents > 0 && <span className="block text-xs font-normal text-ocupado">inclui taxa {brl(r.fee_cents)}</span>}</span>
@@ -100,7 +110,7 @@ export default function Painel() {
           </button>
         ))}
       </section>
-      {mode && <Editor key={mode.id ?? mode.kind} mode={mode} onClose={() => setMode(null)} onSaved={() => { setMode(null); load(); loadCred(); }} onOpen={(id) => setMode({ id })} />}
+      {mode && <Editor key={mode.id ?? mode.kind} mode={mode} onClose={() => setMode(null)} onSaved={() => { setMode(null); load(); loadCred(); loadPk(); }} onOpen={(id) => setMode({ id })} />}
     </main>
   );
 }

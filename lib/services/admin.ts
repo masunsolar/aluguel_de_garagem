@@ -12,6 +12,8 @@ import { nameKey, plateKey } from "../identity";
 import { apartmentKey } from "../apartment";
 import { afterCancel, autoApply, creditInfo, lotsFor, openLots, paidOutsideCredit, reconcile, settle, sumLots, valueBeforeCancel } from "./credit";
 import type { Who } from "../identity";
+import { PACKAGE_MONEY } from "./credit";
+import { reconcilePackageUses } from "./packages";
 
 const FIELDS = {
   startAt: ["start_at", "entrada"], endAt: ["end_at", "saída"], status: ["status", "status"], name: ["name", "responsável"],
@@ -36,7 +38,7 @@ async function clash(e: any, start: Date, end: Date, selfId: string | null): Pro
 }
 
 export async function listAll() {
-  const rows = await sql`select r.*, (select count(*)::int from reservation_photos p where p.reservation_id = r.id) as photo_count,
+  const rows = await sql`select r.*, r.package_day::text as package_day, (select count(*)::int from reservation_photos p where p.reservation_id = r.id) as photo_count,
     (select count(*)::int from payment_receipts c where c.reservation_id = r.id) as receipt_count,
     coalesce((select sum(u.amount_cents) from credit_uses u where u.reservation_id = r.id), 0)::int as credit_cents
     from reservations r where r.deleted_at is null order by r.start_at desc`;
@@ -44,7 +46,7 @@ export async function listAll() {
 }
 
 export async function getDetail(id: string) {
-  const [r] = await sql`select *, coalesce((select sum(u.amount_cents) from credit_uses u where u.reservation_id = reservations.id), 0)::int as credit_cents
+  const [r] = await sql`select *, package_day::text as package_day, coalesce((select sum(u.amount_cents) from credit_uses u where u.reservation_id = reservations.id), 0)::int as credit_cents
     from reservations where id = ${id} and deleted_at is null`;
   if (!r) return null;
   const events = await sql`select actor, action, details, created_at from reservation_events where reservation_id = ${id} order by created_at, id`;
@@ -56,8 +58,10 @@ export async function getDetail(id: string) {
   if (row.payment_status === "pendente" && !["cancelada", "bloqueada"].includes(row.status) && row.total_cents > row.credit_cents && !charge.some((c) => c.id === id))
     charge.push({ id, start_at: row.start_at, end_at: row.end_at, total_cents: row.total_cents, fee_cents: row.fee_cents ?? 0, credit_cents: row.credit_cents });
   charge.sort((a, b) => a.start_at.localeCompare(b.start_at));
-  const credit = row.status === "bloqueada" ? null : await creditInfo(id, r as Who);
-  return { ...row, charge, credit, events: events.map((e) => ({ ...e, details: json(e.details), created_at: iso(e.created_at) })), photos: photos.map((p) => p.id as string),
+  const credit = row.status === "bloqueada" || r.package_id ? null : await creditInfo(id, r as Who);
+  const [pk] = r.package_id ? await sql`select id, plan_name, plan_kind, valid_until::text as valid_until from use_packages where id = ${r.package_id}` : [];
+  const pkg = pk ? { id: pk.id as string, planName: pk.plan_name as string, kind: pk.plan_kind as string, validUntil: pk.valid_until as string } : null;
+  return { ...row, pkg, charge: r.package_id ? [] : charge, credit, events: events.map((e) => ({ ...e, details: json(e.details), created_at: iso(e.created_at) })), photos: photos.map((p) => p.id as string),
     receipts: receipts.map((c) => ({ id: c.id as string, mime: c.mime as string, created_at: iso(c.created_at) })) };
 }
 
@@ -87,8 +91,19 @@ export async function createAdmin(i: z.infer<typeof adminCreateSchema>) {
 }
 
 export async function updateAdmin(id: string, patch: z.infer<typeof adminPatchSchema>) {
-  const [cur] = await sql`select * from reservations where id = ${id} and deleted_at is null`;
+  const [cur] = await sql`select *, package_day::text as package_day from reservations where id = ${id} and deleted_at is null`;
   if (!cur) return false;
+  const pkg: string | null = cur.package_id ?? null;
+  if (pkg) {
+    // Check-in de pacote: vale R$ 0 e o uso é controlado pelo pacote. Bloqueia o que não faz sentido, com mensagem clara.
+    if (cur.status === "cancelada" && patch.status && patch.status !== "cancelada")
+      throw new UserError("Check-in de pacote cancelado não volta. Faça um novo check-in no painel Pacotes (o saldo é conferido de novo).");
+    if (patch.status === "bloqueada") throw new UserError("Um check-in de pacote não vira bloqueio. Cancele o check-in e crie um bloqueio.");
+    if ((patch.totalCents != null && patch.totalCents !== cur.total_cents) || (patch.feeCents !== undefined && patch.feeCents !== Number(cur.fee_cents ?? 0)))
+      throw new UserError(PACKAGE_MONEY);
+    if (patch.paymentStatus && patch.paymentStatus !== cur.payment_status) throw new UserError(PACKAGE_MONEY);
+    if (patch.priceMode === "recalc") throw new UserError("Check-in de pacote não é recalculado como avulso (valeria o horário cheio). O valor fica R$ 0; o excedente vai numa reserva separada.");
+  }
   const next: Record<string, any> = { ...cur };
   const changes: Record<string, { from: any; to: any }> = {};
   const show = (col: string, v: any) => (v == null || v === "" ? null : col.endsWith("_at") ? fmtBR(v) : col === "total_cents" ? brl(v) : v);
@@ -114,7 +129,8 @@ export async function updateAdmin(id: string, patch: z.infer<typeof adminPatchSc
   const before = reactivating && cur.total_cents === 0 ? await valueBeforeCancel(id) : null; // valor de antes do cancelamento
   let use = curUse;
   let preco: "manual" | "recalculado" | "mantido" | "restaurado" | undefined;
-  if (next.status === "cancelada") { use = 0; fee = 0; next.payment_status = "pendente"; }
+  if (pkg) { use = 0; fee = 0; } // check-in de pacote: sempre R$ 0, pagamento e detalhamento continuam os do pacote
+  else if (next.status === "cancelada") { use = 0; fee = 0; next.payment_status = "pendente"; }
   else if (patch.totalCents != null && patch.totalCents !== curUse) { use = patch.totalCents; preco = "manual"; }
   else if (before && (!timesChanged || patch.priceMode !== "recalc")) { use = before.totalCents - before.feeCents; fee = patch.feeCents ?? before.feeCents; preco = "restaurado"; }
   else if ((timesChanged || (reactivating && cur.total_cents === 0)) && next.status !== "bloqueada") {
@@ -148,6 +164,7 @@ export async function updateAdmin(id: string, patch: z.infer<typeof adminPatchSc
   // Crédito: "voltar para pendente" devolve todo o crédito abatido (é desfazer o pagamento) e não reaplica.
   // Nos demais casos devolve o que a reserva não pode mais segurar (cancelou, valor diminuiu) e reaplica nas pendências.
   const who = { name: next.name, apartment: next.apartment, plate: next.plate };
+  if (pkg) { if (cancelling) await reconcilePackageUses(pkg, "admin", id); return true; } // só o uso volta; nada de crédito em dinheiro
   if (cancelling) await afterCancel(id, who, cashPaid, "admin");
   else if (cur.payment_status === "pago" && next.payment_status === "pendente") await settle(id, "admin", true);
   else { await settle(id, "admin"); await autoApply(who, "admin"); }
@@ -155,9 +172,10 @@ export async function updateAdmin(id: string, patch: z.infer<typeof adminPatchSc
 }
 
 export async function softDelete(id: string) {
-  const r = await sql`with u as (update reservations set deleted_at = now(), updated_at = now() where id = ${id} and deleted_at is null returning id)
-    insert into reservation_events (reservation_id, actor, action, details) select id, 'admin', 'excluida', '{}'::jsonb from u returning reservation_id`;
-  if (r.length) await reconcile(id, "admin"); // crédito abatido nela volta para a pessoa
+  const r = await sql`with u as (update reservations set deleted_at = now(), updated_at = now() where id = ${id} and deleted_at is null returning id, package_id)
+    insert into reservation_events (reservation_id, package_id, actor, action, details) select id, package_id, 'admin', 'excluida', '{}'::jsonb from u returning reservation_id, package_id`;
+  if (r.length && r[0].package_id) await reconcilePackageUses(r[0].package_id, "admin", id); // check-in de pacote: o uso volta
+  else if (r.length) await reconcile(id, "admin"); // crédito abatido nela volta para a pessoa
   return r.length > 0;
 }
 
